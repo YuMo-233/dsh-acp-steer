@@ -105,3 +105,4 @@ ACP 的 `stopReason` 只有 `end_turn` / `max_tokens` / `max_turn_requests` / `r
 - **不是打断。** `steer()` 的语义是「下一个步边界消费」，正在跑的那次工具调用会跑完。要立即停用 `session/cancel`。
 - **一轮里的多次转向按到达顺序消费。** `held` 只负责记账，顺序由 Agent 的 inbox 决定。
 - **并发会话互不干扰。** 三张表都按 sessionId 分键。
+- **图片字节不归传输层管。** 传输层只把内容原样交给 `steer()`（它等价于 `send(input, "next-step", true)`，与 `followup` 同一条通道）。存入的附件对象与空闲路径的字节级一致；模型能否真“看见”步中途的图片，取决于上游对这类消息的处理。
