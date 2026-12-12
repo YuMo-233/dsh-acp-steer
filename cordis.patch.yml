@@ -1,0 +1,22 @@
+# Mounts the steering-aware ACP server in place of the stock one.
+#
+# The stock row is switched off rather than edited: its name, inject and config
+# stay exactly as shipped, so deleting the dependency on this bundle restores
+# the previous behaviour with nothing to undo. The replacement gets a different
+# id because an insert appends rather than replaces — reusing `acp` here would
+# leave two servers competing for the same stdio.
+#
+# The replacement repeats the stock row's provider and model so that installing
+# this bundle alone changes nothing about which model answers. A profile that
+# picks its own gateway overrides them on `acp-steer`, not on `acp`.
+
+- id: acp
+  disabled: true
+
+- insert:
+    - id: acp-steer
+      name: dsh-acp-steer
+      inject: [acpAppStartup]
+      config:
+        provider: deepseek-official
+        model: deepseek-v4-flash

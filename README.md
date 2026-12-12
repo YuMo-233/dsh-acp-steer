@@ -1,0 +1,163 @@
+# dsh-acp-steer
+
+[![CI](https://github.com/YuMo-233/dsh-acp-steer/actions/workflows/node.js.yml/badge.svg)](https://github.com/YuMo-233/dsh-acp-steer/actions/workflows/node.js.yml)
+[![License](https://img.shields.io/github/license/YuMo-233/dsh-acp-steer)](LICENSE)
+![Node](https://img.shields.io/badge/node-%3E%3D22.5-blue?logo=node.js&logoColor=white)
+
+**主管想改方向，工人却在错路上做完了全部活。**
+
+ACP 一个会话同时只认一句 prompt。第二句在上一轮没跑完时到达，官方实现当场拒绝：
+
+```
+Invalid params: a prompt is already in flight for this session
+```
+
+于是改方向只剩取消重来一条路——已经跑完的活全部作废。dsh-acp-steer 换掉这层传输：**忙的时候把话递进去当转向，闲的时候照常开新一轮。**
+调用方的「prompt 返回 = 活干完了」契约不变。
+
+> 只在 ACP 跑起来的 profile 里生效。装进 desktop 这类 profile 不会有任何行为，启动日志里会多一条 `patch: entry "acp" not found`，可以忽略。
+
+## 安装
+
+已经装过 `@deepseek-ai/dsh` CLI 的话，把 `npx @deepseek-ai/dsh` 换成 `dsh` 即可。
+
+```sh
+npx @deepseek-ai/dsh plugin --profile acp add github:YuMo-233/dsh-acp-steer
+```
+
+桌面版用户在插件管理界面里搜 `dsh-acp-steer` 安装，把 `acp` 换成 `desktop`。
+
+<details>
+<summary>没有 git，或者连不上 GitHub？</summary>
+
+改走 tarball，pnpm 直接下载解压，不需要 git 二进制：
+
+```sh
+npx @deepseek-ai/dsh plugin --profile acp add https://github.com/YuMo-233/dsh-acp-steer/archive/refs/tags/v0.1.0.tar.gz
+```
+
+注意这把版本钉死在 URL 里。升级时把 `v0.1.0` 换成新 tag 重新装一次。
+
+</details>
+
+<details>
+<summary>要改这个插件的源码？</summary>
+
+```sh
+git clone https://github.com/YuMo-233/dsh-acp-steer.git
+cd dsh-acp-steer
+npx @deepseek-ai/dsh plugin --profile acp add .
+```
+
+pnpm 建软链，改代码重启 DSH 即生效。手改 profile 的 `package.json` 和 `cordis.patch.yml` 是多余且有害的——插件包自带 `dsh.bundle.patch`，装完由 profile 自动登记。
+
+</details>
+
+### 原来的 provider / model 配置要挪个位置
+
+本插件按「关掉官方 `acp` 行 + 插入 `acp-steer` 行」的方式接管，因为 patch 只能追加、不能改名也不能覆盖。所以 profile 的 `cordis.patch.yml` 里如果给 `acp` 配过东西，要挪到新 id 上：
+
+```yaml
+# 之前
+- id: acp
+  config:
+    provider: some-gateway
+    model: some-model
+
+# 之后
+- id: acp-steer
+  config:
+    provider: some-gateway
+    model: some-model
+```
+
+没配过的不用动——bundle 自带与官方 `acp` 行一致的默认值。
+
+## 它解决什么
+
+主管给工人发话，工人应该立刻知道，而不是等这一轮干完才读。
+
+| | 官方 ACP | dsh-acp-steer |
+|---|---|---|
+| 第二句 prompt | `-32602` 拒绝 | 接受，作为转向交给运行中的那一轮 |
+| 改方向 | 只能取消重来，已完成的活作废 | 工人在下一个步边界就地改道 |
+| 主管发完话 | 拿不到结果，也不知道工人收到没有 | 请求挂起到该轮真正结束，带着 `stopReason` 返回 |
+| 排队 | 第二句要等第一轮跑完才被看到 | 没有队列，即时生效 |
+
+## 怎么判断
+
+只看一件事：这个会话现在有没有一轮在跑。
+
+| 到达时 | 处理 | 客户端看到 |
+|---|---|---|
+| 空闲 | 照常转发，开新一轮 | 正常结果 |
+| 有一轮在跑 | 转成转向投给活的 Agent，请求挂起 | 该轮结束时返回同一个 `stopReason` |
+
+没有 `isSteer` 之类的标记协议——时间本身就表达了意图，和人在终端里插话一样。
+
+## 实现
+
+只做一件事：**顶替传输层**。
+
+```js
+// 官方那一行原样挂载，只是换掉 stream
+const stream = config.stream ?? ndJsonStream(stdout, stdin)
+```
+
+`config.stream` 是官方留给测试注入的参数。本插件 import 装在安装目录里的服务端模块，把包好的 `stream` 递给它，其余原封不动。
+
+入站只检查 `session/prompt` 一个方法：
+
+- 该会话无在途请求 → 放行，记下 id
+- 该会话有在途请求 → 取出文本、`agent.steer(...)`、扣下这个 id
+- 在途请求的响应出站、该会话清空 → 把扣下的 id 全部按同一个 `stopReason` 回掉
+
+权限请求、session 更新、取消、进度通知全部透传，因为只拦了一个方法。
+
+## 为什么不是 dsh-kube-script 脚本
+
+[kube-script](https://github.com/YuMo-233/dsh-kube-script) 的脚本改的是**已经挂着的东西**：服务实例、事件、配置、fetch。而这里要拦的位置是：
+
+```ts
+const stream: Stream = config.stream ?? ndJsonStream(...)
+```
+
+`config.stream` 是 `apply()` 的**参数**，只有调用 `apply()` 的人能给。而 `AcpSession`、`implementation`、`connection` 全是 `apply()` 内的局部量，没有任何一个挂到 ctx 上，脚本拿不到引用。
+
+| | kube-script | 本项目 |
+|---|---|---|
+| 改什么 | 已挂载的服务 / 事件 / 配置 | 装载那一刻递进去的参数 |
+| 怎么改 | 拿到活实例原地 patch | 自己当调用方 |
+| 动不动源码 | 不动 | 不动 |
+| 适用时机 | 插件已经挂好之后 | 插件被挂载时 |
+
+所以它是一个插件，不是一个脚本。
+
+## 能力边界
+
+- **转向只收文本。** 带图片或音频的 prompt 在忙时会得到 `-32602`，而不是被悄悄剥掉——调用方以为发出去了、其实没发，比直接说不收更糟。
+- **不是打断。** 转向在下一个步边界被消费，正在跑的那次工具调用照样跑完。要立即停，用 ACP 原生的 `session/cancel`。
+- **挂起的请求要等到该轮真的结束。** ACP 的 `stopReason` 只有 `end_turn` / `max_tokens` / `max_turn_requests` / `refusal` / `cancelled` 几个值，没有「已转向」这一项，所以不能提前应答。
+
+## 卸掉
+
+删掉 profile 里的 `dsh-acp-steer`，重启。官方 `acp` 行从头到尾没被改过，只是被 `disabled: true` 关掉，删掉本插件就自动恢复。
+
+## 深入阅读
+
+| 文档 | 内容 |
+|---|---|
+| [docs/pitfalls.md](docs/pitfalls.md) | 6 条硬约束，每条都是真故障换来的 |
+| [docs/design.md](docs/design.md) | 传输层的状态机、为什么这样定语义 |
+
+## 开发
+
+```sh
+npm test
+```
+
+测试不起真模型、不连网络：喂 JSON-RPC 帧进出，断言转向被调用、id 被扣下、该轮结束后按同一个 `stopReason` 回掉。
+
+## License
+
+[MIT](./LICENSE)

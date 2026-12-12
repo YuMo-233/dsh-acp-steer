@@ -1,0 +1,48 @@
+{
+  "name": "dsh-acp-steer",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "让 ACP 客户端在 Agent 干活途中插话：忙的时候把话递进去当转向，闲的时候照常开新一轮",
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
+    "acp",
+    "agent-client-protocol",
+    "steering"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YuMo-233/dsh-acp-steer.git"
+  },
+  "bugs": {
+    "url": "https://github.com/YuMo-233/dsh-acp-steer/issues"
+  },
+  "homepage": "https://github.com/YuMo-233/dsh-acp-steer#readme",
+  "author": "YuMo (https://github.com/YuMo-233)",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "docs",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "test": "node --test",
+    "prepublishOnly": "npm test"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
