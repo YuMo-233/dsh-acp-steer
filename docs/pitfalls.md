@@ -74,7 +74,7 @@ Cannot find package '@deepseek-ai/dsh-acp'
 
 这道门禁值得单独记一笔：官方在 `initialize` 里算一次 `supportsAcpImagePrompts`（要求附件库提供栅格格式 **且** 当前路由声明 `image` 输入），把结果作为 `imageEnabled` 传给每次准入；客户端被告知 `image: false` 之后，任何图片都该回 `inline image prompts were not advertised by this connection`。插件绕开了 `AcpSession.prompt`，这道门也就跟着没了——所以 `admitSteering` 必须自己检查附件库的 `imageLimits.mediaTypes`，不能只看路由。否则同一张图：闲时发被拒，忙时发却入库转向。
 
-顺带一条：`ctx.get('attachments')` 和 `ctx.get('llm')` 都是可缺失的服务，官方没把 `attachments` 写进 `inject`，本插件照样保持不写——缺服务时按官方同一个错误回，不要提前假定它一定在。
+顺带一条：`attachments` 和 `llm` 不完全一样。官方把 `llm` 写进了 `inject`，没它就根本不会激活，所以不要为它写「缺了怎么办」的分支（写了也是死代码）；只有 `attachments` 是可缺失服务——官方没把它写进 `inject`，本插件照样保持不写，缺服务时按官方同一个错误回，不要提前假定它一定在。
 
 ## 8. 安装目录只靠环境变量找，客户端会永远卡在启动
 

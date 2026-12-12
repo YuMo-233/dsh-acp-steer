@@ -252,9 +252,8 @@ test('an image is refused when the current route declares no image input', async
 })
 
 test('an image is refused when the route cannot be resolved at all', async () => {
-  const services = imageCapable()
-  delete services.llm
-  const t = harness({ services })
+  // A session whose agent has no model route yet: nothing to ask about image input.
+  const t = harness({ status: 'running', services: imageCapable(), route: {} })
   t.send(prompt(1, '开始干活'))
   await until(() => t.forwarded.length === 1)
 

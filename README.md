@@ -16,11 +16,11 @@ Invalid params: a prompt is already in flight for this session
 于是改方向只剩取消重来一条路——已经跑完的活全部作废。dsh-acp-steer 换掉这层传输：**忙的时候把话递进去当转向，闲的时候照常开新一轮。**
 调用方的「prompt 返回 = 活干完了」契约不变。
 
-> 只在 ACP 跑起来的 profile 里生效。装进 desktop / web 这类 profile 不会有任何行为，启动日志里会多两行——`patch: entry "acp" not found`，以及 `acp-steer (dsh-acp-steer): pending (waiting for service: acpAppStartup)`。两行都可以忽略，那个 `pending` 是常驻状态，不会自己消失。
+> 只在 ACP 跑起来的 profile 里生效。装进 desktop / web 这类 profile 不会有任何行为，启动时会多出一行 `dsh: warning: 1 entry did not activate` 和一行 `acp-steer (dsh-acp-steer): pending (waiting for service: acpAppStartup)`。两行都可以忽略，那个 `pending` 是常驻状态，不会自己消失。另外 `patch: entry "acp" not found` 不在这里——它只在 `--dump-config` 的 stderr 里出现，前缀是 `dsh: [dsh-acp-steer]`。
 
 ## 安装
 
-已经装过 `@deepseek-ai/dsh` CLI 的话，把 `npx @deepseek-ai/dsh` 换成 `dsh` 即可。
+已经装过 `@deepseek-ai/dsh` CLI 的话，把 `npx @deepseek-ai/dsh` 换成 `dsh` 即可。另外 `plugin` 子命令底层调的是 pnpm，PATH 里得有它，缺了会直接 `pnpm was not found` 并退出 127。
 
 ```sh
 npx @deepseek-ai/dsh plugin --profile acp add github:YuMo-233/dsh-acp-steer
@@ -64,7 +64,7 @@ cd dsh-acp-steer
 npx @deepseek-ai/dsh plugin --profile acp add .
 ```
 
-pnpm 建软链，改代码重启 DSH 即生效。手改 profile 的 `package.json` 和 `cordis.patch.yml` 是多余且有害的——插件包自带 `dsh.bundle.patch`，装完由 profile 自动登记。
+pnpm 建软链，改代码重启 DSH 即生效。`package.json` 和 `bundles` 不用手改——插件包自带 `dsh.bundle.patch`，装包时自动登记。`cordis.patch.yml` 只在一种情况下需要动：你以前给 `acp` 行配过 provider/model，那就得把它挪到 `acp-steer` 上，见下一节。
 
 </details>
 
@@ -126,13 +126,13 @@ const stream = config.stream ?? ndJsonStream(stdout, stdin)
 
 `config.stream` 是官方留给测试注入的参数。本插件 import 装在安装目录里的服务端模块，把包好的 `stream` 递给它，其余原封不动。
 
-入站只检查 `session/prompt` 一个方法：
+入站只决定 `session/prompt` 去哪：
 
 - 该会话无在途请求 → 放行，记下 id
 - 该会话有在途请求 → 按官方同一套规则准入内容、`agent.steer(...)`、扣下这个 id
 - 在途请求的响应出站、该会话清空 → 把扣下的 id 全部按同一个 `stopReason` 回掉
 
-权限请求、session 更新、取消、进度通知全部透传，因为只拦了一个方法。
+`session/cancel` 和 `session/close` 只在本插件这边记一笔（已经取消 / 会话没了），然后原样转给服务端；权限请求、session 更新、进度通知全部一帧不改。至于本插件自己回的帧，只限于三种不走服务端更划算的情况：行不可解析 `-32700`、行不是 JSON-RPC 对象 `-32600`、同一请求 id 重复出现 `-32600`。
 
 内容准入的规则是从官方 `admitAcpPrompt` 复刻的：文本和 `resource_link` 直接收，内联图片按 `image/png|jpeg|webp|gif` 加规范 base64 校验后写进附件库，音频和内嵌 `resource` 拒掉。那个函数官方没导出，所以只能复刻——这是本项目唯一一处照抄上游逻辑的地方，升级 DSH 时要跟着核对。
 
@@ -172,8 +172,11 @@ const connection = app.connect(stream)
 再加一条体感：启动后头几秒 stdout 是安静的（上游初始化的时间），别把这段当成没挂上。
 
 ## 卸掉
+```sh
+npx @deepseek-ai/dsh plugin --profile acp remove dsh-acp-steer
+```
 
-删掉 profile 里的 `dsh-acp-steer`，重启。官方 `acp` 行从头到尾没被改过，只是被 `disabled: true` 关掉，删掉本插件就自动恢复，并且保留原来的 `config`。
+然后重启 DSH。官方 `acp` 行从头到尾没被改过，只是被 `disabled: true` 关掉，删掉本插件就自动恢复，并且保留原来的 `config`。
 
 两件收尾：按上面「配置要挪个位置」搬过家的，要把 `- id: acp-steer` 那一块从自己的 `cordis.patch.yml` 里删掉（否则每次启动一条 `patch: entry "acp-steer" not found`），并把 provider/model 搬回 `acp` 行——不搬就回落到默认路由了。
 

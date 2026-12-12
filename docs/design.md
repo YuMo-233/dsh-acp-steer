@@ -99,16 +99,18 @@ ACP 的 `stopReason` 只有 `end_turn` / `max_tokens` / `max_turn_requests` / `r
 
 ## 透了什么，为什么安全
 
-入站只检查 `method === 'session/prompt'`，其余原样 enqueue；出站除了记账不做任何修改。所以：
+入站只改写 `session/prompt` 的去向；`session/cancel` 和 `session/close` 只在本插件这边记一笔状态（已经取消 / 会话没了），然后照转；其余原样 enqueue。出站除了记账不做任何修改。所以：
 
 - `session/request_permission`（权限请求回程）不受影响；
 - `session/update`（流式进度）逐条原样过；
-- `session/cancel` 直接到服务端，转向不拦取消。
+- `session/cancel` 还是直接到服务端，转向不拦取消。
+
+本插件自己会回帧的只有三种情况，都是「不转给服务端也比转了好」的：行不可解析 → `-32700`；行不是 JSON-RPC 对象 → `-32600`；同一个请求 id 重复出现 → `-32600`（先回错，原来那个照跑，客户端才分得开）。
 
 ## 边界
 
 - **不是打断。** `steer()` 的语义是「下一个步边界消费」，正在跑的那次工具调用会跑完。要立即停用 `session/cancel`。
 - **已经递进去的话撤不回来。** `steer()` 成功即进了 inbox，没有撤回接口；`cancel` 只保证立刻透传，且取消之后到的 prompt 会变成新一轮。
 - **一轮里的多次转向按到达顺序消费。** `held` 只负责记账，顺序由 Agent 的 inbox 决定。
-- **并发会话互不干扰。** 三张表都按 sessionId 分键。
+- **并发会话互不干扰。** 四张表（外加 `parkedIds`、`cancelling` 两个集合）要么按 sessionId、要么按请求 id 分键，同一个会话的账只被这个会话的帧触碰。
 - **图片字节不归传输层管。** 传输层只把内容原样交给 `steer()`（它等价于 `send(input, "next-step", true)`，与 `followup` 同一条通道）。存入的附件对象与空闲路径的字节级一致；模型能否真“看见”步中途的图片，取决于上游对这类消息的处理。
