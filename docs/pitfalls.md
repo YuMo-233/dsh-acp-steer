@@ -121,8 +121,10 @@ for (let dir = dirname(process.argv[1]); ; dir = dirname(dir)) {
 
 **正确做法**：投递前问一下 Agent 自己——`ctx.agents.get(sessionId).status === 'running'` 就再等一会儿（100 ms 一档，最多 2 秒），到点还没安静就照样投，不许无限等。
 
-**还得有一条兜底**：就算等对了窗口，也不能假设「交了就一定有人接」。所以每个已投递的 prompt 都挂一个监视：超过 15 秒没应答、而 Agent 报它根本没在跑任何一轮，就回 `-32603`（`the session never started this prompt; send it again`）并把它从在途表里删掉。
+**还得有一条兜底**：就算等对了窗口，也不能假设「交了就一定有人接」。所以每个已投递的 prompt 都挂一个监视：超过 15 秒没应答、而且 Agent 报它根本没在跑任何一轮，就放弃它（`-32603`，`the session never started this prompt; send it again`），同时把被它连累的账一起结清：那一轮里已递进去的转向回一条明确的 `-32603 … send it again`，没递进去的改成自己开一轮。否则放弃父请求会把子请求一起沉到底，客户端同时丢两条。
 
-这里的判定用时间做不了主——一轮跑十分钟是正常的。能用的是 Agent 自己的阶段：**没应答 + 没在跑 = 丢了**。看见这句话就让客户端重发，比让它挂着强。
+这里的判定用时间做不了主——一轮跑十分钟是正常的。能用的是 Agent 自己的阶段：**没应答 + 没在跑 = 丢了**。但只看阶段不够：官方 bridge 在根轮 idle 之后还要等整棵子代理树排空才回话（`waitForTreeWork`），这段窗口里阶段读到的就是 `idle`，而请求明明是活的。所以判丢前还要看会话自己的事件号有没有动过（`agent.session.seq`）：动过就说明被接手了，继续等。两个证据都指向「没人接手」才判丢。
 
-排查时开 `DSH_ACP_STEER_TRACE=1`，stderr 会一行一条决策：`admit-as-turn` / `park` / `steer` / `release` / `forward` / `abandon`，带请求 id 和 session id，一眼能看出是谁把哪一句咽了。
+排查时开 `DSH_ACP_STEER_TRACE=1`，stderr 会一行一条决策：`admit-as-turn` / `park` / `steer` / `release` / `forward` / `abandon` / `settle` / `watch … session moved on`，带请求 id 和 session id，一眼能看出是谁把哪一句咽了。
+
+最后一道防线是「接缝被抽掉」：整个做法靠服务端读 `config.stream` 这一个不导出的字段。若某个版本不再读它，bridge 照工作、转向静默失效，看上去就像从来没人中途插过话。所以转发第一条请求时会启动一个 10 秒的定时器，期间服务端一次都没写过 stdout 就往 stderr 打一行告警。

@@ -41,15 +41,15 @@ npx @deepseek-ai/dsh plugin --profile acp add github:YuMo-233/dsh-acp-steer
 改走 tarball，pnpm 直接下载解压，不需要 git 二进制：
 
 ```sh
-npx @deepseek-ai/dsh plugin --profile acp add https://github.com/YuMo-233/dsh-acp-steer/archive/refs/tags/v0.1.3.tar.gz
+npx @deepseek-ai/dsh plugin --profile acp add https://github.com/YuMo-233/dsh-acp-steer/archive/refs/tags/v0.1.4.tar.gz
 ```
 
-注意这把版本钉死在 URL 里。升级时把 `v0.1.3` 换成新 tag 重新装一次。
+注意这把版本钉死在 URL 里。升级时把 `v0.1.4` 换成新 tag 重新装一次。
 
 机器装了企业证书或 SSL 拦截、pnpm 直接下载报 `UNABLE_TO_VERIFY_LEAF_SIGNATURE` 时（设 `npm_config_strict_ssl=false` 也过不去），先手动下再本地装：
 
 ```sh
-curl -sSLk -o dsh-acp-steer.tar.gz https://github.com/YuMo-233/dsh-acp-steer/archive/refs/tags/v0.1.3.tar.gz
+curl -sSLk -o dsh-acp-steer.tar.gz https://github.com/YuMo-233/dsh-acp-steer/archive/refs/tags/v0.1.4.tar.gz
 npx @deepseek-ai/dsh plugin --profile acp add ./dsh-acp-steer.tar.gz
 ```
 
@@ -165,9 +165,11 @@ const connection = app.connect(stream)
 - **已经递进去的话撤不回来。** `agent.steer()` 成功即进了这一轮的收件箱，没有撤回接口；再发 `cancel` 只是让它别再继续。能保证的是 `cancel` 立刻透传，以及取消之后到的 prompt 走新一轮而不是塞进正在死的那一轮。
 - **挂起的请求要等到该轮真的结束。** ACP 的 `stopReason` 只有 `end_turn` / `max_tokens` / `max_turn_requests` / `refusal` / `cancelled` 几个值，没有「已转向」这一项，所以不能提前应答。
 - **取消之后、紧接着发的新一句，会等 Agent 真的不再是 running 才投出去。** 否则新一句可能落在正在收尾的那一轮里，既没被转向也没开成新一轮，客户端就只能一直转圈。最多等 2 秒，到点照样投。
-- **交出去却没人接手的 prompt，15 秒后会得到一个 `-32603`，而不是永久挂起。** 判定依据是 Agent 自己报的状态：请求没应答、但 Agent 说它没在跑任何一轮，那就不是「慢」，是丢了。给个错误让客户端可以重试，比让人盯着转圈好。
+- **交出去却没人接手的 prompt，15 秒后会得到一个 `-32603`，而不是永久挂起。** 判定依据是 Agent 自己报的状态加它自己的事件日志：请求没应答、Agent 说它没在跑任何一轮、而这一步里会话一条事件都没追加过——那才是丢。只要会话动过（比如根轮已经 idle、子代理还在干活，官方自己就是等到这时候才回话），就继续等，不判丢。给个错误让客户端可以重试，比让人盯着转圈好；而把真跑着的当成丢了，代价是同一件事做两遍。
 
-两件事不归这个插件管，别算它头上：`session/load` / `session/fork` / `session/set_mode` 这些方法官方 bridge 本来就没实现，一律 `-32601`；stdout 上那些不是 JSON 的横幅行（来自其他往 stdout 写东西的插件）官方也照收，本插件对出站只做记录、不修改。
+三件事不归这个插件管，但会找上来，先写在这里：`session/load` / `session/fork` / `session/set_mode` 这些方法官方 bridge 本来就没实现，一律 `-32601`；**同进程的其他插件会往 stdout 打非 JSON 行**（启动时一条固定横幅，偶发还有一条调试日志落在一轮对话中间）——本插件对出站只做记录、不修改，而严格按行 `JSON.parse` 的客户端会当场炸；还有**被取消的那一句会留在会话上下文里**，所以取消之后紧接着追问，实测偶发（约 2/7）模型挑旧那条来答，帧还是 `end_turn`，客户端无从分辨——这是模型层的手感，不是传输层的契约。
+
+再加一条体感：启动后头几秒 stdout 是安静的（上游初始化的时间），别把这段当成没挂上。
 
 ## 卸掉
 
