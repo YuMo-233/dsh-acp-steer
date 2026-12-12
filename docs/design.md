@@ -23,7 +23,7 @@ const connection = app.connect(stream)
 
 外部想拿到其中任何一个都没有路径：
 
-- 它们不进 ctx，`api.service.patch` 没有目标；
+- 它们不进 ctx，没有任何服务可以换、也没有事件可以挂；
 - `AcpSession` 类没有导出，`prototype` 也改不了；
 - 两个包都是 ESM，命名导出是不可变绑定，改不了 `createAcpAgentApp`。
 

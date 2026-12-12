@@ -116,24 +116,26 @@ const stream = config.stream ?? ndJsonStream(stdout, stdin)
 
 权限请求、session 更新、取消、进度通知全部透传，因为只拦了一个方法。
 
-## 为什么不是 dsh-kube-script 脚本
+## 为什么必须是一个插件
 
-[kube-script](https://github.com/YuMo-233/dsh-kube-script) 的脚本改的是**已经挂着的东西**：服务实例、事件、配置、fetch。而这里要拦的位置是：
+因为要拦的那个位置，只有插件的装载代码够得着。
+
+官方 `apply()` 里有四样东西：
 
 ```ts
-const stream: Stream = config.stream ?? ndJsonStream(...)
+const sessions = new Map()          // 会话表
+const implementation = { ... }      // ACP handler 实现
+const stream = config.stream ?? ndJsonStream(...)
+const connection = app.connect(stream)
 ```
 
-`config.stream` 是 `apply()` 的**参数**，只有调用 `apply()` 的人能给。而 `AcpSession`、`implementation`、`connection` 全是 `apply()` 内的局部量，没有任何一个挂到 ctx 上，脚本拿不到引用。
+全部是函数内的局部量，一个都不进 ctx。所以任何「等插件挂好再去改它」的思路都找不到目标：没有服务可以换，没有事件可以挂，类也没导出。
 
-| | kube-script | 本项目 |
-|---|---|---|
-| 改什么 | 已挂载的服务 / 事件 / 配置 | 装载那一刻递进去的参数 |
-| 怎么改 | 拿到活实例原地 patch | 自己当调用方 |
-| 动不动源码 | 不动 | 不动 |
-| 适用时机 | 插件已经挂好之后 | 插件被挂载时 |
+唯一从外面递得进去的，是 `apply()` 的**参数**。而参数只有调用者能给。
 
-所以它是一个插件，不是一个脚本。
+本插件的做法就是自己当调用者：import 装在安装目录里的服务端模块，把一个包装过的 `stream` 递进去。官方代码一行没改——`config.stream` 这个入口本来就是它留给测试的。
+
+这是本插件唯一跟装载顺序耦合的地方：它必须能拿到 `acpAppStartup` 这个服务，所以 `inject` 里写着它，不能提前跑。
 
 ## 能力边界
 
