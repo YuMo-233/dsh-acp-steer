@@ -2,7 +2,8 @@
 
 [![CI](https://github.com/YuMo-233/dsh-acp-steer/actions/workflows/node.js.yml/badge.svg)](https://github.com/YuMo-233/dsh-acp-steer/actions/workflows/node.js.yml)
 [![License](https://img.shields.io/github/license/YuMo-233/dsh-acp-steer)](LICENSE)
-![Node](https://img.shields.io/badge/node-%3E%3D22.5-blue?logo=node.js&logoColor=white)
+![Node](https://img.shields.io/badge/node-%3E%3D24.9-blue?logo=node.js&logoColor=white)
+![dsh](https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.5%20%3C0.3-blue)
 
 **主管想改方向，工人却在错路上做完了全部活。**
 
@@ -15,7 +16,7 @@ Invalid params: a prompt is already in flight for this session
 于是改方向只剩取消重来一条路——已经跑完的活全部作废。dsh-acp-steer 换掉这层传输：**忙的时候把话递进去当转向，闲的时候照常开新一轮。**
 调用方的「prompt 返回 = 活干完了」契约不变。
 
-> 只在 ACP 跑起来的 profile 里生效。装进 desktop 这类 profile 不会有任何行为，启动日志里会多一条 `patch: entry "acp" not found`，可以忽略。
+> 只在 ACP 跑起来的 profile 里生效。装进 desktop / web 这类 profile 不会有任何行为，启动日志里会多两行——`patch: entry "acp" not found`，以及 `acp-steer (dsh-acp-steer): pending (waiting for service: acpAppStartup)`。两行都可以忽略，那个 `pending` 是常驻状态，不会自己消失。
 
 ## 安装
 
@@ -27,7 +28,12 @@ npx @deepseek-ai/dsh plugin --profile acp add github:YuMo-233/dsh-acp-steer
 
 桌面版插件管理界面管的是桌面自己的 `desktop` profile，那个 profile 不走 ACP，装上去不会有行为。你的 ACP profile 请用上面的命令装。
 
-装完重启 DSH。生效的标志是：主管在工人干活途中的第二句话不再被 `-32602` 拒掉。
+装完**重启 DSH，并让 ACP 客户端重新连一次**。这两步之前，表现和没装完全一样（patch 是启动时合成的，`plugin add` 只装了包、改了 `package.json`）。
+
+验收动作两个，任选：
+
+1. `dsh --profile acp --dump-config`，看到 `- id: acp` 后面带 `disabled: true`，并且存在一条 `- id: acp-steer`。
+2. 更直接：主管在工人干活途中发第二句话，不再收到 `-32602`。
 
 <details>
 <summary>没有 git，或者连不上 GitHub？</summary>
@@ -35,10 +41,17 @@ npx @deepseek-ai/dsh plugin --profile acp add github:YuMo-233/dsh-acp-steer
 改走 tarball，pnpm 直接下载解压，不需要 git 二进制：
 
 ```sh
-npx @deepseek-ai/dsh plugin --profile acp add https://github.com/YuMo-233/dsh-acp-steer/archive/refs/tags/v0.1.2.tar.gz
+npx @deepseek-ai/dsh plugin --profile acp add https://github.com/YuMo-233/dsh-acp-steer/archive/refs/tags/v0.1.3.tar.gz
 ```
 
-注意这把版本钉死在 URL 里。升级时把 `v0.1.2` 换成新 tag 重新装一次。
+注意这把版本钉死在 URL 里。升级时把 `v0.1.3` 换成新 tag 重新装一次。
+
+机器装了企业证书或 SSL 拦截、pnpm 直接下载报 `UNABLE_TO_VERIFY_LEAF_SIGNATURE` 时（设 `npm_config_strict_ssl=false` 也过不去），先手动下再本地装：
+
+```sh
+curl -sSLk -o dsh-acp-steer.tar.gz https://github.com/YuMo-233/dsh-acp-steer/archive/refs/tags/v0.1.3.tar.gz
+npx @deepseek-ai/dsh plugin --profile acp add ./dsh-acp-steer.tar.gz
+```
 
 </details>
 
@@ -74,6 +87,10 @@ pnpm 建软链，改代码重启 DSH 即生效。手改 profile 的 `package.jso
 ```
 
 没配过的不用动——bundle 自带与官方 `acp` 行一致的默认值。
+
+**忘了挪不会报错，只会静默换路由。** 留在旧 `acp` 行上的配置不会生效（那行已经被关掉了），而插件自己的默认值是 `deepseek-official / deepseek-v4-flash`：ACP 照常启动、`initialize` 照常返回，但回答问题的模型换了；机器上没有官方凭据时会变成每次 prompt 都鉴权失败。插件启动时会往 stderr 打一行提示，看到 `mounting with the stock default route` 就说明正在跑默认路由。
+
+另外两件事别做：把 `acp` 行重新 `disabled: false`（两个服务抢同一对 stdio，一条请求回两份响应），或者自己再 insert 一个 `acp-steer`（同 id 插两次不报错，实际哪条生效不确定）。
 
 ## 它解决什么
 
@@ -142,20 +159,27 @@ const connection = app.connect(stream)
 
 ## 能力边界
 
-- **转向收什么，和官方 prompt 完全一致。** 文本、`resource_link`、内联图片都收；音频和内嵌 `resource` 跟官方一样拒掉。带图片时当前模型路由必须声明支持图片输入，否则按官方同一套规则报错。任何被拒的内容都会明确回 `-32602`，而不是被悄悄剥掉——调用方以为发出去了、其实没发，比直接说不收更糟。
+- **转向收什么，和官方 prompt 完全一致。** 文本、`resource_link`、内联图片都收；音频和内嵌 `resource` 跟官方一样拒掉。图片除了要求当前模型路由声明支持图片输入，还要过官方在 `initialize` 时就告知客户端的连接级能力：附件库不提供栅格格式时，客户端拿到的就是 `image: false`，那么忙时插也照样拒——同一个东西忙时闲时必须一个结果。任何被拒的内容都会明确回 `-32602`，而不是被悄悄剥掉——调用方以为发出去了、其实没发，比直接说不收更糟。
 - **图片能不能被模型「看见」，取决于上游。** 图片会按官方同一套规则存进附件库，字节与空闲路径存入的完全相同，再以常规附件块交给模型。但实测有上游只给“步中途插入”的图片返回一片空白，同一张图放到空闲时发就正常——这层在模型服务那一侧，插件绕不过去。要确保图片真的被识别，就在没有一轮在跑时把它发进 prompt。
 - **不是打断。** 转向在下一个步边界被消费，正在跑的那次工具调用照样跑完。要立即停，用 ACP 原生的 `session/cancel`。
+- **已经递进去的话撤不回来。** `agent.steer()` 成功即进了这一轮的收件箱，没有撤回接口；再发 `cancel` 只是让它别再继续。能保证的是 `cancel` 立刻透传，以及取消之后到的 prompt 走新一轮而不是塞进正在死的那一轮。
 - **挂起的请求要等到该轮真的结束。** ACP 的 `stopReason` 只有 `end_turn` / `max_tokens` / `max_turn_requests` / `refusal` / `cancelled` 几个值，没有「已转向」这一项，所以不能提前应答。
+- **取消之后、紧接着发的新一句，会等 Agent 真的不再是 running 才投出去。** 否则新一句可能落在正在收尾的那一轮里，既没被转向也没开成新一轮，客户端就只能一直转圈。最多等 2 秒，到点照样投。
+- **交出去却没人接手的 prompt，15 秒后会得到一个 `-32603`，而不是永久挂起。** 判定依据是 Agent 自己报的状态：请求没应答、但 Agent 说它没在跑任何一轮，那就不是「慢」，是丢了。给个错误让客户端可以重试，比让人盯着转圈好。
+
+两件事不归这个插件管，别算它头上：`session/load` / `session/fork` / `session/set_mode` 这些方法官方 bridge 本来就没实现，一律 `-32601`；stdout 上那些不是 JSON 的横幅行（来自其他往 stdout 写东西的插件）官方也照收，本插件对出站只做记录、不修改。
 
 ## 卸掉
 
-删掉 profile 里的 `dsh-acp-steer`，重启。官方 `acp` 行从头到尾没被改过，只是被 `disabled: true` 关掉，删掉本插件就自动恢复。
+删掉 profile 里的 `dsh-acp-steer`，重启。官方 `acp` 行从头到尾没被改过，只是被 `disabled: true` 关掉，删掉本插件就自动恢复，并且保留原来的 `config`。
+
+两件收尾：按上面「配置要挪个位置」搬过家的，要把 `- id: acp-steer` 那一块从自己的 `cordis.patch.yml` 里删掉（否则每次启动一条 `patch: entry "acp-steer" not found`），并把 provider/model 搬回 `acp` 行——不搬就回落到默认路由了。
 
 ## 深入阅读
 
 | 文档 | 内容 |
 |---|---|
-| [docs/pitfalls.md](docs/pitfalls.md) | 6 条硬约束，每条都是真故障换来的 |
+| [docs/pitfalls.md](docs/pitfalls.md) | 11 条硬约束，每条都是真故障换来的 |
 | [docs/design.md](docs/design.md) | 传输层的状态机、为什么这样定语义 |
 
 ## 开发

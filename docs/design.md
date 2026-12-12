@@ -33,21 +33,22 @@ const connection = app.connect(stream)
 
 ## 状态机
 
-传输层维护三张表：
+传输层维护四张表：
 
 | 表 | 键 | 值 | 作用 |
 |---|---|---|---|
 | `active` | sessionId | 在途请求 id 集合 | 判断「这个会话忙不忙」 |
 | `owner` | 请求 id | sessionId | 出站响应回来时反查它属于谁 |
 | `held` | sessionId | 被扣下的请求 id 列表 | 等这一轮结束时统一回掉 |
-
+| `queued` | 请求 id | sessionId | 已该投但 Agent 还在收尾，等它安静再投 |
 入站：
 
 ```
 session/prompt?
   ├─ 否 → 放行
   └─ 是
-      ├─ active 里该会话为空 → 记入 active/owner，放行
+      ├─ active 里该会话为空 → 记入 active/owner，放行（并挂上「没人接手就回错」的监视）
+      ├─ 该会话正在被取消 → 扣下不下发，不放行
       └─ 否则 → 按官方规则准入内容 → agent.steer(msg)
               ├─ 失败 → 立刻回 -32602/-32603，不放行
               └─ 成功 → 记入 held，不放行（关键：不回响应）
@@ -60,7 +61,7 @@ session/prompt?
   └─ 是 → 从 owner 取出 sessionId
           → 从该会话的 active 里删掉这个 id
           → active 空了？
-              └─ 是 → 把 held 里所有 id 按同一个 stopReason 回掉
+              └─ 是 → held 里已转向的按同一个 stopReason 回掉；没投成的等 Agent 不再是 running 再投
 ```
 
 ## 三个语义决定
@@ -88,7 +89,7 @@ ACP 的 `stopReason` 只有 `end_turn` / `max_tokens` / `max_turn_requests` / `r
 | `image` | 校验 mime 与规范 base64 → 存进附件库 → 产出 `{ type: 'image', attachment }` |
 | `audio` / `resource` / 其他 | `-32602` 拒掉 |
 
-图片额外要求当前路由声明支持图片输入（`resolveModelInfo().inputModalities` 含 `image`），这是官方对空闲路径的同一个前置条件。所有校验都在写盘之前完成，所以被拒的 prompt 不会留下半条消息，也不会留下孤儿附件。
+图片要过两道门，和官方一致：一是连接级能力，官方在 `initialize` 里算一次 `supportsAcpImagePrompts`（附件库提供栅格格式 **且** 路由声明 `image` 输入）并告知客户端，插件没有这条连接信息可查，就在每次准入时直接检查附件库的 `imageLimits.mediaTypes`，不满足回 `inline image prompts were not advertised by this connection`；二是当前路由声明支持图片输入（`resolveModelInfo().inputModalities` 含 `image`）。所有校验都在写盘之前完成，所以被拒的 prompt 不会留下半条消息，也不会留下孤儿附件。
 
 `admitAcpPrompt` 没有导出，这段只能复刻——升级 DSH 后第一件事就是把它和官方实现对齐。任何被拒的内容都明确回 `-32602`，不做「剥掉图片、把文字塞进去」：调用方以为图片发出去了、其实没发，比直接说不收更糟。
 
@@ -103,6 +104,7 @@ ACP 的 `stopReason` 只有 `end_turn` / `max_tokens` / `max_turn_requests` / `r
 ## 边界
 
 - **不是打断。** `steer()` 的语义是「下一个步边界消费」，正在跑的那次工具调用会跑完。要立即停用 `session/cancel`。
+- **已经递进去的话撤不回来。** `steer()` 成功即进了 inbox，没有撤回接口；`cancel` 只保证立刻透传，且取消之后到的 prompt 会变成新一轮。
 - **一轮里的多次转向按到达顺序消费。** `held` 只负责记账，顺序由 Agent 的 inbox 决定。
 - **并发会话互不干扰。** 三张表都按 sessionId 分键。
 - **图片字节不归传输层管。** 传输层只把内容原样交给 `steer()`（它等价于 `send(input, "next-step", true)`，与 `followup` 同一条通道）。存入的附件对象与空闲路径的字节级一致；模型能否真“看见”步中途的图片，取决于上游对这类消息的处理。

@@ -4,12 +4,16 @@
 
 ## 1. patch 里插同 id 的行不会覆盖，会多出一条
 
-**症状**：DSH 起来后行为异常，两个 ACP 服务抢同一对 stdio。
+**症状**：DSH 起来后行为异常，两个 ACP 服务抢同一对 stdio，一条请求会收到**两条**响应。
 
 **原因**：`insert:` 是追加，不是替换。id 相同也只是追加两条。
 
 **正确做法**：先 `- id: acp` + `disabled: true` 关掉原行，再用**不同的 id** 插入。本插件的 `cordis.patch.yml` 就是这么写的。
 
+两个必须知道的下游现象：
+
+- **不要在自己的 `cordis.patch.yml` 里把 `acp` 行重新 `disabled: false`。** bundle 层先合并、你自己的层后合并，写一句「开回来」就是两行同时启用，同一个 `initialize` 回两份。自查：`dsh --profile acp --dump-config`，`- id: acp` 后面必须带 `disabled: true`。
+- **不要自己再 insert 一个 `acp-steer`。** 同 id 插两次不报错，`--dump-config` 里会出现两条、各带各的 `config`，实际只有一条接管 stdio，且是哪条不确定。转向静默用了旧配置时，只有这么看才发现。
 ## 2. patch 的 `name` 是断言，不是改名
 
 **症状**：
@@ -66,7 +70,9 @@ Cannot find package '@deepseek-ai/dsh-acp'
 
 **原因**：`dsh-acp` 整个包只 `export { Config, apply, inject, name }`。真正干活的 `admitAcpPrompt`、`decodeImage`、`assertImageRoute` 全是模块内局部函数，没导出。
 
-**正确做法**：照官方实现复刻一份（本插件 `lib/index.js` 里的 `admitSteering`），并把它当成**需要跟着上游走的东西**——升级 DSH 后先比对这几个函数：`IMAGE_MEDIA_TYPES`、`CANONICAL_BASE64`、空内容判定、错误文案。漏跟的后果很隐蔽：闲时发能过、忙时发被拒，两边行为不一致。
+**正确做法**：照官方实现复刻一份（本插件 `lib/index.js` 里的 `admitSteering`），并把它当成**需要跟着上游走的东西**——升级 DSH 后先比对这几个函数：`IMAGE_MEDIA_TYPES`、`CANONICAL_BASE64`、空内容判定、错误文案，**以及连接级的图片门禁 `supportsAcpImagePrompts`**。漏跟的后果很隐蔽：闲时发能过、忙时发被拒，两边行为不一致。
+
+这道门禁值得单独记一笔：官方在 `initialize` 里算一次 `supportsAcpImagePrompts`（要求附件库提供栅格格式 **且** 当前路由声明 `image` 输入），把结果作为 `imageEnabled` 传给每次准入；客户端被告知 `image: false` 之后，任何图片都该回 `inline image prompts were not advertised by this connection`。插件绕开了 `AcpSession.prompt`，这道门也就跟着没了——所以 `admitSteering` 必须自己检查附件库的 `imageLimits.mediaTypes`，不能只看路由。否则同一张图：闲时发被拒，忙时发却入库转向。
 
 顺带一条：`ctx.get('attachments')` 和 `ctx.get('llm')` 都是可缺失的服务，官方没把 `attachments` 写进 `inject`，本插件照样保持不写——缺服务时按官方同一个错误回，不要提前假定它一定在。
 
@@ -88,3 +94,35 @@ for (let dir = dirname(process.argv[1]); ; dir = dirname(dir)) {
 ```
 
 找不到时要把候选路径全部打进错误里——这类故障在客户端那边只表现为「慢」，没有提示可查，错误字符串是唯一线索。
+
+反过来也要防一手：环境变量**有值但指向过期位置**（换机、迁移安装目录、父服务自带旧值）时，不能直接拿它当答案。先当候选验证一遍，验不出来再退回 `argv[1]`，只有全部失败才抛。
+
+## 9. 启动失败必须自己喊一声，否则客户端只会干等
+
+**症状**：不管因为什么原因没起来（找不到安装目录、上游改了导出、import 报错），客户端都是同一个表现：一直等 `initialize`，最后自己超时。stdout 上一个字节都没有。
+
+**原因**：官方把 `acp` 这个插件列在 `requiredStartupEntryIds` 里，它失败会拦住启动并报错；本插件把 `acp` 行禁用了，自己顶上去，但 `acp-steer` 不在那份 required 列表里，所以它的失败只降级成一条 warning。而唯一的 ACP 服务没起来就等于没人回话。
+
+**正确做法**：`apply()` 里包一层 try/catch，失败时在 stdout 回一帧 JSON-RPC 错误（带上客户端那个 `initialize` 的 id），再去抛。这样「挂了」和「很慢」在客户端眼里才分得开。已经这么做了，见 `reportStartupFailure`。
+
+## 10. 已经递进去的转向撤不回来
+
+**症状**：发完转向紧接着 `session/cancel`，工人仍然按转向的内容改了方向。
+
+**原因**：转向是在步边界被消费的，一旦 `agent.steer()` 成功，那句话就进了这一轮的收件箱，插件没有撤回它的接口。
+
+**正确做法**：把 `cancel` 当「别再继续」而不是「撤回我说过的话」。插件能保证的是：`cancel` 不会被排队（立刻转发）、取消之后到的那句 prompt 走新一轮而不是塞进正在死的那一轮。要真正撤销语义，得在上游的 steering 接口里做。
+
+## 11. 取消后立刻发的那一句，不能拿到应答就马上投
+
+**症状**：客户端的「停止并再次发送」按钮（两帧连发）之后，新那一句有时从头到尾没有任何应答。界面上就是一个永远转的圈，重连才恢复。
+
+**原因**：父轮那条 `stopReason: cancelled` 是给客户看的，Agent 自己的阶段这时往往还是 `running`（正在收尾被中断的工具调用）。在这个窗口里把新 prompt 交给服务端，它既不是一次能转向的步边界，也不是一个干净的新轮次：消息进了收件箱，却没人接手开轮。
+
+**正确做法**：投递前问一下 Agent 自己——`ctx.agents.get(sessionId).status === 'running'` 就再等一会儿（100 ms 一档，最多 2 秒），到点还没安静就照样投，不许无限等。
+
+**还得有一条兜底**：就算等对了窗口，也不能假设「交了就一定有人接」。所以每个已投递的 prompt 都挂一个监视：超过 15 秒没应答、而 Agent 报它根本没在跑任何一轮，就回 `-32603`（`the session never started this prompt; send it again`）并把它从在途表里删掉。
+
+这里的判定用时间做不了主——一轮跑十分钟是正常的。能用的是 Agent 自己的阶段：**没应答 + 没在跑 = 丢了**。看见这句话就让客户端重发，比让它挂着强。
+
+排查时开 `DSH_ACP_STEER_TRACE=1`，stderr 会一行一条决策：`admit-as-turn` / `park` / `steer` / `release` / `forward` / `abandon`，带请求 id 和 session id，一眼能看出是谁把哪一句咽了。
