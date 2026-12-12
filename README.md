@@ -25,7 +25,9 @@ Invalid params: a prompt is already in flight for this session
 npx @deepseek-ai/dsh plugin --profile acp add github:YuMo-233/dsh-acp-steer
 ```
 
-桌面版用户在插件管理界面里搜 `dsh-acp-steer` 安装，把 `acp` 换成 `desktop`。
+桌面版插件管理界面管的是桌面自己的 `desktop` profile，那个 profile 不走 ACP，装上去不会有行为。你的 ACP profile 请用上面的命令装。
+
+装完重启 DSH。生效的标志是：主管在工人干活途中的第二句话不再被 `-32602` 拒掉。
 
 <details>
 <summary>没有 git，或者连不上 GitHub？</summary>
