@@ -20,11 +20,14 @@ function harness(options = {}) {
 
   /** Messages the plugin turned into steering. */
   const steered = []
+  /** What the fake agent reports as its phase, so a test can end a turn by hand. */
+  const agentState = { status: options.status }
   const agents = {
     get: (sessionId) => sessionId === 'live'
       ? {
         steer: (message) => steered.push(message),
         model: { current: () => options.route ?? { provider: 'test-provider', model: 'test-model' } },
+        get status() { return agentState.status },
       }
       : undefined,
   }
@@ -35,6 +38,7 @@ function harness(options = {}) {
     stdin,
     stdout,
     isImageAdmissionError: (error) => error?.name === 'AttachmentError',
+    ...(options.transport ?? {}),
   })
 
   /** Messages the transport let through towards the server. */
@@ -66,12 +70,13 @@ function harness(options = {}) {
   const send = (message) => stdin.write(`${JSON.stringify(message)}\n`)
   /** Write raw bytes as the client would, for frames that are not JSON. */
   const sendRaw = (text) => stdin.write(text)
-
+  /** Close the client's end of the wire, as a caller that is done sending would. */
+  const close = () => { stdin.end() }
   /** Answer one request as the server would. */
   const writer = transport.writable.getWriter()
   const answer = (message) => writer.write(message)
 
-  return { send, sendRaw, answer, forwarded, outbound, steered }
+  return { send, sendRaw, close, answer, forwarded, outbound, steered, agentState }
 }
 
 /**
@@ -103,9 +108,10 @@ const blockPrompt = (id, blocks) => ({
 /**
  * Run the harness up to the point where a turn is in flight.
  * @returns the harness, already holding one forwarded prompt.
+ * @param options - passed to the harness, for tests that change the agent or timings.
  */
-async function busy() {
-  const t = harness()
+async function busy(options = {}) {
+  const t = harness(options)
   t.send(prompt(1, '开始干活'))
   await until(() => t.forwarded.length === 1)
   return t
@@ -114,6 +120,7 @@ async function busy() {
 /** Host services good enough to admit an image. */
 const imageCapable = () => ({
   attachments: {
+    imageLimits: { mediaTypes: ['image/png', 'image/jpeg', 'image/webp'] },
     saveImages: async (images) => images.map((image, index) => ({ id: `attachment-${index}`, mediaType: image.mediaType })),
   },
   llm: {
@@ -262,6 +269,23 @@ test('an image is refused when no attachment store is mounted', async () => {
   assert.equal(t.steered.length, 0)
 })
 
+test('an image is refused when the connection never advertised image prompts', async () => {
+  // The store offers no raster format, so `initialize` told the client `image: false`.
+  // A mid-turn image must be refused for the same reason the idle path refuses it.
+  const services = imageCapable()
+  services.attachments.imageLimits = { mediaTypes: ['text/plain'] }
+  const t = harness({ services })
+  t.send(prompt(1, '开始干活'))
+  await until(() => t.forwarded.length === 1)
+
+  t.send(blockPrompt(2, [{ type: 'image', data: IMAGE_DATA, mimeType: 'image/png' }]))
+  await until(() => t.outbound.length === 1)
+
+  assert.equal(t.outbound[0].error.code, -32602)
+  assert.match(t.outbound[0].error.message, /not advertised by this connection/)
+  assert.equal(t.steered.length, 0)
+})
+
 test('a rejected attachment is reported as the caller error it is', async () => {
   const services = imageCapable()
   services.attachments.saveImages = async () => {
@@ -351,7 +375,7 @@ test('steering carrying neither text nor an image is refused', async () => {
   await until(() => t.outbound.length === 1)
 
   assert.equal(t.outbound[0].error.code, -32602)
-  assert.match(t.outbound[0].error.message, /requires text or image content/)
+  assert.match(t.outbound[0].error.message, /empty prompt/)
   assert.equal(t.steered.length, 0)
 })
 
@@ -378,18 +402,182 @@ test('outbound messages reach the client byte-for-byte', async () => {
   assert.deepEqual(t.outbound[0], notification)
 })
 
-test('a frame that is not JSON is dropped without breaking the stream', async () => {
+test('a frame that is not JSON is refused with a parse error', async () => {
+  const t = await busy()
+  // A malformed frame must not poison the buffer that follows it, and the caller
+  // must hear that its frame was refused.
+  t.sendRaw('{ not json\n')
+  t.send(prompt(2, '改方向'))
+  await until(() => t.steered.length === 1)
+
+  assert.equal(t.forwarded.length, 1)
+  assert.equal(t.outbound.length, 1)
+  assert.equal(t.outbound[0].error.code, -32700)
+  assert.equal(t.outbound[0].id, null)
+})
+
+test('a frame that is not an object is refused rather than forwarded', async () => {
+  const t = harness()
+
+  t.sendRaw('42\n')
+  await until(() => t.outbound.length === 1)
+
+  assert.equal(t.outbound[0].error.code, -32600)
+  assert.equal(t.forwarded.length, 0)
+})
+
+test('a final frame without a newline still reaches the server', async () => {
+  const t = harness()
+
+  t.sendRaw(JSON.stringify(prompt(1, '开始干活')))
+  t.close()
+  await until(() => t.forwarded.length === 1)
+
+  assert.equal(t.forwarded[0].id, 1)
+})
+
+/**
+ * Services whose image write waits until the test lets it through, so a slow
+ * admission can be observed in the middle.
+ * @returns the gate to open, and the host services using it.
+ */
+function gatedImages() {
+  let open
+  const gate = new Promise((settle) => { open = settle })
+  return {
+    open,
+    services: {
+      attachments: {
+        imageLimits: { mediaTypes: ['image/png', 'image/jpeg', 'image/webp'] },
+        saveImages: async (images) => {
+          await gate
+          return images.map((image, index) => ({ id: `attachment-${index}`, mediaType: image.mediaType }))
+        },
+      },
+      llm: { resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }) },
+    },
+  }
+}
+
+test('a prompt held for a slow admission settles when the turn ends first', async () => {
+  const gated = gatedImages()
+  const t = harness({ services: gated.services })
+  t.send(prompt(1, '开始干活'))
+  await until(() => t.forwarded.length === 1)
+
+  // The turn is busy, so this image prompt is held while its bytes are written.
+  t.send(blockPrompt(2, [{ type: 'image', mimeType: 'image/png', data: IMAGE_DATA }]))
+  await new Promise((settle) => setTimeout(settle, 20))
+
+  // The turn ends before the write does: the request must not be orphaned.
+  await t.answer({ jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } })
+  gated.open()
+  await until(() => t.forwarded.some((message) => message.id === 2))
+
+  // Nothing is steered into a turn that is gone, and the caller is not answered
+  // twice: the forwarded prompt owns the single response it will get.
+  assert.equal(t.steered.length, 0)
+  assert.equal(t.outbound.filter((message) => message.id === 2).length, 0)
+})
+
+test('a cancel is forwarded while a steering admission is still pending', async () => {
+  const gated = gatedImages()
+  const t = harness({ services: gated.services })
+  t.send(prompt(1, '开始干活'))
+  await until(() => t.forwarded.length === 1)
+
+  t.send(blockPrompt(2, [{ type: 'image', mimeType: 'image/png', data: IMAGE_DATA }]))
+  await new Promise((settle) => setTimeout(settle, 20))
+  t.send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'live' } })
+
+  // The cancel must not queue behind the image write.
+  await until(() => t.forwarded.some((message) => message.method === 'session/cancel'))
+  assert.equal(t.steered.length, 0)
+  gated.open()
+})
+
+test('a prompt sent right after a cancel becomes a fresh turn, not steering', async () => {
   const t = await busy()
 
-  // A malformed frame must not poison the buffer that follows it.
-  const original = console.error
-  console.error = () => {}
-  try {
-    t.sendRaw('{ not json\n')
-    t.send(prompt(2, '改方向'))
-    await until(() => t.steered.length === 1)
-  } finally {
-    console.error = original
-  }
-  assert.equal(t.forwarded.length, 1)
+  t.send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'live' } })
+  t.send(prompt(2, '换个方向'))
+  await until(() => t.forwarded.some((message) => message.method === 'session/cancel'))
+
+  assert.equal(t.steered.length, 0)
+  assert.equal(t.forwarded.some((message) => message.id === 2), false)
+
+  // The cancelled turn ends: the held prompt takes the slot it frees.
+  await t.answer({ jsonrpc: '2.0', id: 1, result: { stopReason: 'cancelled' } })
+  await until(() => t.forwarded.some((message) => message.id === 2))
+
+  // It is a real prompt now: it gets no answer from the transport, and it is not
+  // described to its caller as the cancellation of the turn it replaced.
+  assert.equal(t.outbound.filter((message) => message.id === 2).length, 0)
+})
+test('a freed prompt waits while the agent still reports a running turn', async () => {
+  // Right after a cancelled turn answers, the agent is still unwinding. Handing the
+  // replacement over inside that window is how a client ends up never hearing back.
+  const t = await busy({ status: 'running', transport: { forwardIdleDelayMs: 5, forwardIdleAttempts: 40, strandedMs: 60000 } })
+
+  t.send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'live' } })
+  t.send(prompt(2, '换个方向'))
+  await until(() => t.forwarded.some((message) => message.method === 'session/cancel'))
+  await t.answer({ jsonrpc: '2.0', id: 1, result: { stopReason: 'cancelled' } })
+
+  await new Promise((settle) => setTimeout(settle, 40))
+  assert.equal(t.forwarded.some((message) => message.id === 2), false)
+
+  t.agentState.status = 'idle'
+  await until(() => t.forwarded.some((message) => message.id === 2))
+})
+
+test('a forwarded prompt the agent never started is answered instead of left hanging', async () => {
+  const t = harness({ status: 'idle', transport: { strandedMs: 20, strandedPollMs: 5 } })
+
+  t.send(prompt(1, '干一半就不见人影的活'))
+  await until(() => t.forwarded.some((message) => message.id === 1))
+  await until(() => t.outbound.some((message) => message.id === 1))
+
+  const [reply] = t.outbound.filter((message) => message.id === 1)
+  assert.equal(reply.error.code, -32603)
+  assert.match(reply.error.message, /never started this prompt/)
+  // Nothing else answers it: giving up is a decision, not a second chance to guess.
+  assert.equal(t.outbound.filter((message) => message.id === 1).length, 1)
+})
+
+test('a slow turn is left alone while the agent is still running', async () => {
+  const t = harness({ status: 'running', transport: { strandedMs: 20, strandedPollMs: 5 } })
+
+  t.send(prompt(1, '慢慢来'))
+  await until(() => t.forwarded.some((message) => message.id === 1))
+  await new Promise((settle) => setTimeout(settle, 80))
+
+  assert.equal(t.outbound.filter((message) => message.id === 1).length, 0)
+})
+
+test('a duplicate request id is refused instead of answered twice', async () => {
+  const t = await busy()
+
+  t.send(prompt(1, '再说一遍'))
+  await until(() => t.outbound.length === 1)
+
+  assert.equal(t.outbound[0].error.code, -32600)
+  assert.equal(t.steered.length, 0)
+})
+
+test('closing a session settles everything still held on it', async () => {
+  const gated = gatedImages()
+  const t = harness({ services: gated.services })
+  t.send(prompt(1, '开始干活'))
+  await until(() => t.forwarded.length === 1)
+
+  t.send(blockPrompt(2, [{ type: 'image', mimeType: 'image/png', data: IMAGE_DATA }]))
+  await new Promise((settle) => setTimeout(settle, 20))
+  t.send({ jsonrpc: '2.0', method: 'session/close', params: { sessionId: 'live' } })
+  await until(() => t.outbound.some((message) => message.id === 2))
+
+  const answer = t.outbound.find((message) => message.id === 2)
+  assert.equal(answer.error.code, -32603)
+  assert.match(answer.error.message, /session was closed/)
+  gated.open()
 })
