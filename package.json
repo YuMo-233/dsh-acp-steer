@@ -1,6 +1,6 @@
 {
   "name": "dsh-acp-steer",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "type": "module",
   "description": "让 ACP 客户端在 Agent 干活途中插话：忙的时候把话递进去当转向，闲的时候照常开新一轮",
   "license": "MIT",
@@ -34,7 +34,8 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=24.9.0",
+    "dsh": ">=0.2.2-rc.5 <0.3.0"
   },
   "scripts": {
     "test": "node --test",
