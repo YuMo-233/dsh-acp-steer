@@ -128,3 +128,20 @@ for (let dir = dirname(process.argv[1]); ; dir = dirname(dir)) {
 排查时开 `DSH_ACP_STEER_TRACE=1`，stderr 会一行一条决策：`admit-as-turn` / `park` / `steer` / `release` / `forward` / `abandon` / `settle` / `watch … session moved on`，带请求 id 和 session id，一眼能看出是谁把哪一句咽了。
 
 最后一道防线是「接缝被抽掉」：整个做法靠服务端读 `config.stream` 这一个不导出的字段。若某个版本不再读它，bridge 照工作、转向静默失效，看上去就像从来没人中途插过话。所以转发第一条请求时会启动一个 10 秒的定时器，期间服务端一次都没写过 stdout 就往 stderr 打一行告警。
+
+## 12. 转向的宣告在 `initialize` 结果里，三个答案各有后果
+
+**症状**：客户端明明支持转向扩展，中途那句话还是排到这一轮结束后才发；插件这边一条 `_session/steering` 都没收到。
+
+**原因**：客户端不会盲试扩展。它在握手时读 `initialize` 结果的 `_meta.steering.supported`，没这句就认为这个 Agent 只支持排队，走自己的排队 / 取消重开逻辑。`agentCapabilities` 里没有这一项，写在那里没人看。
+
+**正确做法**：出站只改这一处——`initialize` 结果上补 `_meta: { steering: { supported: true } }`，其余字节不动（`announceSteering()`）。同时 `_session/steering` 必须在本插件里自己答，转给服务端只会换回 `-32601`，客户端会把“这方法没见过”当成“这 Agent 不支持”。
+
+**三个答案的下游后果（按客户端自己的实现算，不是我们能定的）**：
+
+- `injected` —— 客户端认这条已投递，安心等这一轮结束。
+- `promptRequired` —— 客户端把它当普通 prompt 重发；走“转向”这条路时，会先给这一轮 1.5 秒自然收尾的宽限，还有未闭合的工具调用就继续等，否则结束这一轮再发。
+- `failed` —— 同一条路上会直接结束这一轮再发。
+- 不回帧、或者传输层直接报错 —— 客户端当成“无法确认”：既不重发也不回滚，人看到一条没确认的消息。
+
+所以三个词都不能当“兜底”用：一轮真在跑的时候回 `failed`，等于让客户端把这轮干掉。只有确定了没有可塞的轮次（空闲、或者这一轮正在被取消）才回 `promptRequired`，其余真拒绝才回 `failed`——内容不合规就属于这一档，后果是客户端会结束这一轮再发。那是客户端的策略，不是本插件造成的丢活。

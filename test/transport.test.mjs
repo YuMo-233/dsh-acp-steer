@@ -833,3 +833,106 @@ test('a server that never writes through the transport is reported', async () =>
     console.error = original
   }
 })
+
+/**
+ * One steering extension call, as a client that knows the extension sends it.
+ * @param id - the request id.
+ * @param text - the text to put into the running turn.
+ * @param sessionId - the session to steer.
+ */
+const steeringCall = (id, text, sessionId = 'live') => ({
+  jsonrpc: '2.0',
+  id,
+  method: '_session/steering',
+  params: { sessionId, prompt: [{ type: 'text', text }] },
+})
+
+test('a steering extension call puts the text into the running turn', async () => {
+  const t = await busy({ status: 'running' })
+
+  t.send(steeringCall(9, '改方向'))
+
+  await until(() => t.outbound.some((message) => message.id === 9))
+  const [reply] = t.outbound.filter((message) => message.id === 9)
+  assert.deepEqual(reply.result, { outcome: 'injected' })
+  assert.equal(t.steered.length, 1)
+  assert.equal(t.steered[0].content[0].text, '改方向')
+  assert.equal(t.forwarded.length, 1, 'the extension must not reach the server that has no such method')
+})
+
+test('a steering extension call with no running turn asks for a prompt instead', async () => {
+  const t = harness({ status: 'idle' })
+
+  t.send(steeringCall(9, '改方向'))
+
+  await until(() => t.outbound.some((message) => message.id === 9))
+  const [reply] = t.outbound.filter((message) => message.id === 9)
+  assert.deepEqual(reply.result, { outcome: 'promptRequired' })
+  assert.equal(t.steered.length, 0, 'steering into no running turn would open an unowned one')
+})
+
+test('a steering extension call the agent refuses is reported as failed', async () => {
+  const t = await busy({
+    status: 'running',
+    onSteer: () => {
+      throw new Error('refused')
+    },
+  })
+
+  t.send(steeringCall(9, '改方向'))
+
+  await until(() => t.outbound.some((message) => message.id === 9))
+  const [reply] = t.outbound.filter((message) => message.id === 9)
+  assert.deepEqual(reply.result, { outcome: 'failed' }, 'a refusal must not be reported as delivered')
+})
+
+test('a steering extension call for a session with no agent is reported as failed', async () => {
+  const t = harness({ status: 'running' })
+
+  t.send(steeringCall(9, '改方向', 'gone'))
+
+  await until(() => t.outbound.some((message) => message.id === 9))
+  const [reply] = t.outbound.filter((message) => message.id === 9)
+  assert.deepEqual(reply.result, { outcome: 'failed' })
+})
+
+test('a steering extension call while the turn is being cancelled asks for a prompt', async () => {
+  const t = await busy({ status: 'running' })
+
+  t.send({ jsonrpc: '2.0', id: 2, method: 'session/cancel', params: { sessionId: 'live' } })
+  t.send(steeringCall(9, '改方向'))
+
+  await until(() => t.outbound.some((message) => message.id === 9))
+  const [reply] = t.outbound.filter((message) => message.id === 9)
+  assert.deepEqual(reply.result, { outcome: 'promptRequired' })
+  assert.equal(t.steered.length, 0, 'the turn it would steer is on its way out')
+})
+
+test('the initialize answer says this agent can steer a running turn', async () => {
+  const t = harness({ status: 'idle' })
+
+  t.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } })
+  await until(() => t.forwarded.length === 1)
+  await t.answer({
+    jsonrpc: '2.0',
+    id: 1,
+    result: { protocolVersion: 1, agentInfo: { name: 'dsh', version: '0.0.0' } },
+  })
+
+  await until(() => t.outbound.length === 1)
+  assert.deepEqual(t.outbound[0].result, {
+    protocolVersion: 1,
+    agentInfo: { name: 'dsh', version: '0.0.0' },
+    _meta: { steering: { supported: true } },
+  })
+})
+
+test('only the initialize answer carries the steering claim', async () => {
+  const t = await busy({ status: 'running' })
+
+  await t.answer({ jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } })
+
+  await until(() => t.outbound.some((message) => message.id === 1))
+  const [reply] = t.outbound.filter((message) => message.id === 1)
+  assert.deepEqual(reply.result, { stopReason: 'end_turn' })
+})
