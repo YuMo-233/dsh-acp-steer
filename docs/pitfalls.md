@@ -58,7 +58,7 @@ Cannot find package '@deepseek-ai/dsh-acp'
 
 **原因**：那个包不是 profile 的依赖，裸名从插件目录解析不到。
 
-**正确做法**：用 `DSH_INSTALL_DIR` 拼出安装目录再 import。Node 能直读 asar 归档，路径稳定。本插件缺这个变量时直接抛错，不静默降级——静默降级会表现为「装上去了但转向不生效」，比启动失败更难查。
+**正确做法**：拼出安装目录再 import，Node 能直读 asar 归档，路径稳定。**但不能只认一个环境变量**，见下一条。
 
 ## 7. 内容准入逻辑只能复刻，不能 import
 
@@ -69,3 +69,22 @@ Cannot find package '@deepseek-ai/dsh-acp'
 **正确做法**：照官方实现复刻一份（本插件 `lib/index.js` 里的 `admitSteering`），并把它当成**需要跟着上游走的东西**——升级 DSH 后先比对这几个函数：`IMAGE_MEDIA_TYPES`、`CANONICAL_BASE64`、空内容判定、错误文案。漏跟的后果很隐蔽：闲时发能过、忙时发被拒，两边行为不一致。
 
 顺带一条：`ctx.get('attachments')` 和 `ctx.get('llm')` 都是可缺失的服务，官方没把 `attachments` 写进 `inject`，本插件照样保持不写——缺服务时按官方同一个错误回，不要提前假定它一定在。
+
+## 8. 安装目录只靠环境变量找，客户端会永远卡在启动
+
+**症状**：某个客户端（例如由它自己的常驻服务再拉起 CLI）装上本插件后，界面一直停在「正在发送…」，十分钟后超时；同一 profile 换成官方 `acp` 行就好的。日志里只有一句含糊的 `agent exited (code 1)`，或者干脆没有错误。
+
+**原因**：`DSH_INSTALL_DIR` 不是 DSH 给插件保证的变量，只有从桌面端自己拉起时才在环境里。父进程环境里没有它时，`apply()` 就找不到 `@deepseek-ai/dsh-acp` 而抛错——但这个 profile 的 `acp` 行是关着的，本插件是唯一的 ACP 服务，服务没起来 → 没有人回 `initialize` → 进程拿着 stdin 一直不退出。对客户端来说就是「一直在启动」，它只会重试和等，不会报错。
+
+**正确做法**：环境变量只当第一候选，真正的兜底是**看自己是怎么被启动的**——`process.argv[1]` 就在安装目录里，往上找第一个含 `@deepseek-ai/dsh-acp` 的 `node_modules` 即可：
+
+```js
+const candidates = []
+if (process.env.DSH_INSTALL_DIR) candidates.push(resolve(process.env.DSH_INSTALL_DIR, '..', '..'))
+for (let dir = dirname(process.argv[1]); ; dir = dirname(dir)) {
+  if (basename(dir) === 'node_modules') candidates.push(dir)
+  if (dirname(dir) === dir) break
+}
+```
+
+找不到时要把候选路径全部打进错误里——这类故障在客户端那边只表现为「慢」，没有提示可查，错误字符串是唯一线索。

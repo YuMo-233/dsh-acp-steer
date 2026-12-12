@@ -35,10 +35,10 @@ npx @deepseek-ai/dsh plugin --profile acp add github:YuMo-233/dsh-acp-steer
 改走 tarball，pnpm 直接下载解压，不需要 git 二进制：
 
 ```sh
-npx @deepseek-ai/dsh plugin --profile acp add https://github.com/YuMo-233/dsh-acp-steer/archive/refs/tags/v0.1.0.tar.gz
+npx @deepseek-ai/dsh plugin --profile acp add https://github.com/YuMo-233/dsh-acp-steer/archive/refs/tags/v0.1.2.tar.gz
 ```
 
-注意这把版本钉死在 URL 里。升级时把 `v0.1.0` 换成新 tag 重新装一次。
+注意这把版本钉死在 URL 里。升级时把 `v0.1.2` 换成新 tag 重新装一次。
 
 </details>
 
